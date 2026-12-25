@@ -1,8 +1,8 @@
 import type { SearchHit } from "./types.ts";
 
 /**
- * Zero-dependency fallback search: paragraph-level keyword scoring.
- * Used when node:sqlite FTS5 is unavailable (Node 22 hosts).
+ * Zero-dependency fallback search: entry-level keyword scoring.
+ * Used when node:sqlite FTS5 is unavailable (Node 22 hosts) or finds nothing.
  */
 
 export interface ScanDoc {
@@ -10,38 +10,41 @@ export interface ScanDoc {
   content: string;
 }
 
-interface Block {
+export interface Block {
   file: string;
   line: number;
   text: string;
 }
 
-function splitBlocks(doc: ScanDoc): Block[] {
+/**
+ * One block per entry: a blank line, a top-level bullet or a heading starts a
+ * new one, so bullets saved on consecutive lines stay separate. Any other line
+ * stays with the entry above it.
+ */
+export function splitBlocks(doc: ScanDoc): Block[] {
   const blocks: Block[] = [];
-  const lines = doc.content.split("\n");
-  let start = 0;
-  let buffer: string[] = [];
-  for (let i = 0; i <= lines.length; i++) {
-    const line = lines[i];
-    if (line === undefined || line.trim() === "") {
-      if (buffer.length > 0) {
-        blocks.push({ file: doc.file, line: start + 1, text: buffer.join("\n") });
-        buffer = [];
-      }
-      start = i + 1;
+  let current: Block | undefined;
+  for (const [i, line] of doc.content.split("\n").entries()) {
+    if (line.trim() === "") {
+      current = undefined;
+    } else if (current && !/^([-*]|#{1,6}) /.test(line)) {
+      current.text += `\n${line}`;
     } else {
-      if (buffer.length === 0) start = i;
-      buffer.push(line);
+      current = { file: doc.file, line: i + 1, text: line };
+      blocks.push(current);
     }
   }
   return blocks;
 }
 
+/** Chinese and Japanese characters: written without spaces, and one can be a word. */
+export const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
 export function tokenize(query: string): string[] {
   return query
     .toLowerCase()
     .split(/[^\p{L}\p{N}_-]+/u)
-    .filter((t) => t.length > 1);
+    .filter((t) => t.length > 1 || UNSPACED.test(t));
 }
 
 /** Score = term hits weighted by term rarity-ish (longer terms worth more). */
@@ -58,6 +61,18 @@ function scoreBlock(text: string, terms: string[]): number {
   return score;
 }
 
+const MAX_SNIPPET_CHARS = 400;
+
+/** The block, or for a long one the part around its first match. */
+function snippet(text: string, terms: string[]): string {
+  if (text.length <= MAX_SNIPPET_CHARS) return text;
+  const haystack = text.toLowerCase();
+  const first = Math.min(...terms.map((t) => haystack.indexOf(t)).filter((i) => i !== -1));
+  const start = first < MAX_SNIPPET_CHARS / 2 ? 0 : first - MAX_SNIPPET_CHARS / 4;
+  const end = start + MAX_SNIPPET_CHARS;
+  return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
+}
+
 export function scanSearch(docs: ScanDoc[], query: string, limit: number): SearchHit[] {
   const terms = tokenize(query);
   if (terms.length === 0) return [];
@@ -69,7 +84,7 @@ export function scanSearch(docs: ScanDoc[], query: string, limit: number): Searc
         hits.push({
           file: block.file,
           line: block.line,
-          snippet: block.text.length > 400 ? `${block.text.slice(0, 400)}…` : block.text,
+          snippet: snippet(block.text, terms),
           score,
         });
       }

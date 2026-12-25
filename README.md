@@ -52,7 +52,7 @@ Recent **failures and corrections are recalled unprompted** at the start of late
 - **Undoable forgetting.** `memory_forget` writes a recovery record before deleting and reports the id; `memory_restore <id>` puts the entries back.
 - **One entry, one line.** A saved entry is one markdown bullet: `memory_forget` removes a single `-` line, `memory_restore` re-appends one line, and lessons/consolidation read the first line only. A multi-line `memory_write` is joined into a single bullet so it cannot leave orphan continuation lines that forget can never reach.
 - **Concurrent writes do not clobber.** `~/.pi/agent/memory/MEMORY.md` and today's daily log are shared by every pi process on the machine. Writes append at the OS level rather than reading the whole file and writing it back, so two sessions saving at the same moment each keep their entry (worst case: a stray blank line) instead of the later write erasing the earlier one.
-- **Real search, zero dependencies.** BM25 full-text search through SQLite FTS5 via `node:sqlite`, built into Node 24+ and Bun. On Node 22 hosts it falls back silently to an in-process paragraph scan. Either way `memory_search` works out of the box, with nothing to install.
+- **Real search, zero dependencies.** BM25 full-text search through SQLite FTS5 via `node:sqlite`, built into Node 24+ and Bun. On Node 22 hosts it falls back silently to an in-process scan. Each bullet is its own result, and Chinese and Japanese words are found inside longer text. Either way `memory_search` works out of the box, with nothing to install.
 
 ## Session notes, if you turn them on
 
