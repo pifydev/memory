@@ -1,5 +1,5 @@
 import type { SearchHit } from "./types.ts";
-import type { ScanDoc } from "./scan.ts";
+import { splitBlocks, UNSPACED, type ScanDoc } from "./scan.ts";
 
 /**
  * BM25 full-text search via node:sqlite FTS5 — compiled into Node >= 24
@@ -39,14 +39,31 @@ export async function ftsAvailable(): Promise<boolean> {
   }
 }
 
+const GAP = "\u200b"; // zero-width space
+const EACH_UNSPACED = new RegExp(UNSPACED.source, "gu");
+
+/**
+ * FTS5's default tokenizer turns a run of Chinese or Japanese into one token, so
+ * a word inside it is never found. With a gap around each character, every one is
+ * a token, and a quoted word matches as a phrase.
+ */
+function spaced(text: string): string {
+  return text.replace(EACH_UNSPACED, `${GAP}$&${GAP}`);
+}
+
+/** The day of a daily log, from its file name. */
+function dayOf(file: string): string {
+  return /(\d{4}-\d{2}-\d{2})\.md$/.exec(file)?.[1] ?? "";
+}
+
 /** Escape a user query into FTS5 phrase syntax (each term quoted, OR'd). */
 export function toFtsQuery(query: string): string {
   const terms = query
     .split(/\s+/)
     .map((t) => t.replace(/"/g, ""))
-    .filter((t) => t.length > 1);
+    .filter((t) => t.length > 1 || UNSPACED.test(t));
   if (terms.length === 0) return '""';
-  return terms.map((t) => `"${t}"`).join(" OR ");
+  return terms.map((t) => `"${spaced(t)}"`).join(" OR ");
 }
 
 export async function ftsSearch(
@@ -57,35 +74,30 @@ export async function ftsSearch(
   if (!(await ftsAvailable()) || !sqlite) return [];
   const db = new sqlite.DatabaseSync(":memory:");
   try {
-    db.exec("CREATE VIRTUAL TABLE mem USING fts5(file, line, body)");
-    const insert = db.prepare("INSERT INTO mem (file, line, body) VALUES (?, ?, ?)");
+    db.exec("CREATE VIRTUAL TABLE mem USING fts5(file, line UNINDEXED, body, day)");
+    const insert = db.prepare("INSERT INTO mem (file, line, body, day) VALUES (?, ?, ?, ?)");
 
-    for (const doc of docs) {
-      // Paragraph-level rows so hits point at a specific block, not a file.
-      const lines = doc.content.split("\n");
-      let start = 0;
-      let buffer: string[] = [];
-      for (let i = 0; i <= lines.length; i++) {
-        const line = lines[i];
-        if (line === undefined || line.trim() === "") {
-          if (buffer.length > 0) {
-            insert.run(doc.file, String(start + 1), buffer.join("\n"));
-            buffer = [];
-          }
-          start = i + 1;
-        } else {
-          if (buffer.length === 0) start = i;
-          buffer.push(line);
-        }
-      }
+    // Entry-level rows so hits point at a specific entry, not a file. One
+    // transaction: a commit per row is several times slower.
+    db.exec("BEGIN");
+    for (const block of docs.flatMap(splitBlocks)) {
+      insert.run(spaced(block.file), String(block.line), spaced(block.text), dayOf(block.file));
     }
+    db.exec("COMMIT");
 
     const rows = db
       .prepare(
-        "SELECT file, line, snippet(mem, 2, '', '', '…', 24) AS snip, bm25(mem) AS rank " +
-          "FROM mem WHERE mem MATCH ? ORDER BY rank LIMIT ?",
+        // Weights for file, line, body and day: a word in the entry counts for more
+        // than one in the path, but a date still favours that day. Where each
+        // character is a token, 24 of them are too few to show, so entries up to
+        // about 330 characters (1000 with the gaps) come back whole.
+        "SELECT file, line, bm25(mem, 0.1, 0, 1, 0.5) AS rank, " +
+          "CASE WHEN instr(body, ?1) = 0 THEN snippet(mem, 2, '', '', '…', 24) " +
+          "WHEN length(body) <= 1000 THEN body " +
+          "ELSE snippet(mem, 2, '', '', '…', 64) END AS snip " +
+          "FROM mem WHERE mem MATCH ?2 ORDER BY rank LIMIT ?3",
       )
-      .all(toFtsQuery(query), limit) as Array<{
+      .all(GAP, toFtsQuery(query), limit) as Array<{
       file: string;
       line: string;
       snip: string;
@@ -94,9 +106,9 @@ export async function ftsSearch(
 
     // bm25() returns lower-is-better; normalize to higher-is-better score.
     return rows.map((r) => ({
-      file: r.file,
+      file: r.file.replaceAll(GAP, ""),
       line: Number.parseInt(r.line, 10) || 1,
-      snippet: r.snip,
+      snippet: r.snip.replaceAll(GAP, ""),
       score: -r.rank,
     }));
   } finally {
